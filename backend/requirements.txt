@@ -1,0 +1,7 @@
+Django==5.2.6
+djangorestframework==3.16.1
+python-dotenv==1.1.1
+scikit-learn==1.7.2
+openai==1.108.1
+pytest==8.4.2
+pytest-django==4.11.1

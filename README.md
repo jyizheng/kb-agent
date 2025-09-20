@@ -1,4 +1,4 @@
-# Customer FAQ System — README
+# Customer FAQ System — README (Django 版本)
 
 > 本 README 基于作业说明整理与扩展，便于直接落地实现与评审演示。作业原始要求摘录与要点见末尾“来源与要求”一节。
 
@@ -29,7 +29,7 @@
 
 构建一个带**知识库**与**工单管理**能力的客服 FAQ 系统。用户通过**对话式界面**向 AI 提问；若 AI 无法给出满意答案，系统自动**生成工单**并存入数据库，提供工单列表页用于查看。
 
-> 该 README 提供一份“参考实现”流程（React + FastAPI + Postgres）。你也可以替换为自己更熟悉的技术栈。
+> 当前仓库已实现：Django + Django REST Framework + 简单 TF‑IDF 知识库检索 + 置信度兜底创建工单。前端（可选）尚未提供，本 README 着重后端能力，可用任意 HTTP Client（curl / Postman）演示。
 
 ---
 
@@ -48,32 +48,35 @@
 ## 系统架构
 
 ```
-[Web UI (React)]
+[Client (curl / future React UI)]
       |
       v
-[FastAPI Backend] ---- [Knowledge Base Store (files)]
-      |                          |
-      |---- LLM Provider --------|
+[Django REST API]
+   ├─ /api/chat/ask  (检索 + 回答 + 低置信度建工单)
+   ├─ /api/tickets   (工单列表)
+   |
+   ├─ 知识检索: TF-IDF (scikit-learn)
+   └─ LLM 可选: OpenAI (存在 API Key 时调用)
       |
       v
-[Database (PostgreSQL)]
-   ├─ tickets (工单)
-   └─ chats   (会话/消息)
+[SQLite/PostgreSQL]
+   ├─ api_ticket
+   └─ api_chatmessage
 ```
 
-* **LLM 提供方**：可选 OpenAI、Ollama/本地 LLM、或其他 API（以便专注“集成能力”，而非模型质量本身）。
+* **检索实现**：加载 `data/knowledge_base.txt`，以段落（空行分隔）切分，使用 TF‑IDF( char ngram ) + 余弦相似度。
+* **置信度**：取第一命中片段相似度作为 confidence；若 `< ANSWER_CONFIDENCE_THRESHOLD` 则触发建工单。
+* **LLM 可插拔**：设置 `OPENAI_API_KEY` 且有命中片段时，用片段拼接提示词调用 OpenAI（默认关闭）。
 
 ---
 
 ## 技术栈与版本
 
-* Frontend：React 18 + Vite
-* Backend：Python 3.11 + FastAPI + Uvicorn
-* DB：PostgreSQL 14+（或用 SQLite/Redis 也可）
-* ORM：SQLAlchemy
-* Test：pytest（后端），Playwright 或 Cypress（端到端）
-
-> 注：作业允许自选技术栈，这里仅为示例。
+* Backend：Python 3.12 + Django 5 + Django REST Framework
+* Retrieval：scikit-learn TF‑IDF
+* DB：默认 SQLite（可切换 PostgreSQL）
+* Test：pytest + pytest-django（已包含 3 个核心测试）
+* Optional LLM：OpenAI Chat Completions (仅在配置 Key 时)
 
 ---
 
@@ -86,34 +89,44 @@ git clone <your-repo-url> faq-system
 cd faq-system
 ```
 
-**后端：**
-
 ```bash
-cd backend
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # 配置 LLM Key / DB 连接
-alembic upgrade head   # 初始化数据库（如使用 Alembic）
+git clone <your-repo-url> kb-agent
+cd kb-agent
+
+# 后端依赖安装
+python -m venv backend/.venv && source backend/.venv/bin/activate
+pip install -r backend/requirements.txt
+cp backend/.env.example backend/.env   # 根据需要填入 OPENAI_API_KEY / DATABASE_URL
+
+# 迁移数据库
+python backend/faqsite/manage.py migrate
+
+# (可选) 创建管理员
+python backend/faqsite/manage.py createsuperuser
 ```
 
-**前端：**
+### 2) 启动开发服务器
 
 ```bash
-cd ../frontend
-pnpm i    # 或 npm i / yarn
-cp .env.example .env
+source backend/.venv/bin/activate
+python backend/faqsite/manage.py runserver 8000
 ```
 
-### 2) 启动
+访问接口示例：
 
 ```bash
-# 后端
-cd backend
-uvicorn app.main:app --reload --port 8000
+# 命中知识库（不创建工单）
+curl -X POST http://127.0.0.1:8000/api/chat/ask \
+      -H 'Content-Type: application/json' \
+      -d '{"sessionId":"s1","message":"请问退款流程是什么"}' | jq
 
-# 前端
-cd ../frontend
-pnpm dev   # 默认 http://localhost:5173
+# 未命中 / 低置信度（创建工单）
+curl -X POST http://127.0.0.1:8000/api/chat/ask \
+      -H 'Content-Type: application/json' \
+      -d '{"sessionId":"s2","message":"火星移民政策是什么","userContact":"user@example.com"}' | jq
+
+# 获取工单列表
+curl http://127.0.0.1:8000/api/tickets | jq
 ```
 
 ---
@@ -123,27 +136,29 @@ pnpm dev   # 默认 http://localhost:5173
 **后端 `.env` 示例：**
 
 ```
-OPENAI_API_KEY=sk-...
-LLM_PROVIDER=openai           # openai / ollama / other
-LLM_MODEL=gpt-4o-mini
-DATABASE_URL=postgresql+psycopg://user:pass@localhost:5432/faq
-KB_PATH=./data/knowledge_base.txt
-ANSWER_CONFIDENCE_THRESHOLD=0.55
+DJANGO_DEBUG=1
+SECRET_KEY=dev-secret-key-change-me
+ALLOWED_HOSTS=*
+KB_PATH=backend/faqsite/data/knowledge_base.txt
+ANSWER_CONFIDENCE_THRESHOLD=0.2
+# 可选
+OPENAI_API_KEY=
+OPENAI_MODEL=gpt-4o-mini
+# PostgreSQL 示例 (留空则使用 SQLite)
+# DATABASE_URL=postgres://user:pass@localhost:5432/faq
 ```
 
-**前端 `.env` 示例：**
-
-```
-VITE_API_BASE=http://localhost:8000
-```
+（当前仓库未包含前端；如将来添加 React/Vite，可设置 `VITE_API_BASE=http://localhost:8000`）
 
 ---
 
 ## 运行与开发
 
-* **知识库热更新**：修改 `data/knowledge_base.txt` 后端可定时或手动重载
-* **日志**：后端输出每次问答的检索片段、匹配分数与工单创建动作
-* **跨域**：FastAPI 启用 CORS 允许 `http://localhost:5173`
+* **知识库更新**：替换或编辑 `backend/faqsite/data/knowledge_base.txt`（段落间空行分隔）。
+* **检索策略**：字符 n-gram (1,2) TF‑IDF，简单、快速、适合中文且无需分词。
+* **置信度阈值**：`settings.ANSWER_CONFIDENCE_THRESHOLD`（默认 0.2）。
+* **可选 LLM**：设置 OPENAI_API_KEY 后，对命中片段再调用模型润色回答。
+* **国际化/时区**：语言 `zh-hans`，时区 `Asia/Shanghai`。
 
 ---
 
@@ -152,7 +167,6 @@ VITE_API_BASE=http://localhost:8000
 ### 单元测试（后端）
 
 ```bash
-cd backend
 pytest -q
 ```
 
@@ -179,38 +193,25 @@ pytest -q
 ## 目录结构建议
 
 ```
-faq-system/
-├─ backend/
-│  ├─ app/
-│  │  ├─ main.py              # FastAPI 入口
-│  │  ├─ deps.py              # 依赖与配置
-│  │  ├─ routers/
-│  │  │  ├─ chat.py           # /chat 对话接口
-│  │  │  └─ tickets.py        # /tickets 工单接口
-│  │  ├─ services/
-│  │  │  ├─ kb.py             # 知识库加载/检索
-│  │  │  ├─ llm.py            # LLM 调用封装
-│  │  │  └─ fallback.py       # 置信度判断与工单触发
-│  │  ├─ models.py            # SQLAlchemy 模型
-│  │  ├─ schemas.py           # Pydantic 模型
-│  │  └─ db.py                # 会话与引擎
-│  ├─ tests/
-│  │  ├─ test_kb.py
-│  │  ├─ test_chat.py
-│  │  └─ test_tickets.py
-│  └─ data/
-│     └─ knowledge_base.txt   # 你的 10 个 URL 抽取后的知识文本
-└─ frontend/
-   ├─ src/
-   │  ├─ pages/
-   │  │  ├─ Chat.tsx
-   │  │  └─ Tickets.tsx
-   │  ├─ components/
-   │  │  ├─ MessageList.tsx
-   │  │  └─ Composer.tsx
-   │  └─ lib/api.ts
-   └─ e2e/
-      └─ chat.spec.ts
+backend/
+      requirements.txt
+      .env.example
+      faqsite/
+            manage.py
+            faqsite/ (项目 settings / urls)
+            api/
+                  models.py        # Ticket / ChatMessage
+                  kb.py            # TF-IDF 段落检索
+                  llm.py           # 检索+可选 LLM
+                  serializers.py
+                  views.py         # ChatAskView / TicketListView
+                  urls.py
+                  migrations/
+            data/knowledge_base.txt
+            tests/
+                  test_chat.py     # 覆盖：命中不建单 + 未命中建单 + 列表
+pytest.ini
+README.md
 ```
 
 ---
@@ -219,34 +220,34 @@ faq-system/
 
 **tickets**
 
-| 字段            | 类型            | 说明                      |
-| ------------- | ------------- | ----------------------- |
-| id            | UUID / SERIAL | 主键                      |
-| question      | TEXT          | 用户原始问题                  |
-| user\_contact | TEXT          | 邮箱/电话/用户ID              |
-| created\_at   | TIMESTAMP     | 创建时间                    |
-| status        | TEXT          | open / pending / closed |
-| meta          | JSONB         | 置信度、匹配证据等               |
+| 字段 | 类型 | 说明 |
+| ---- | ---- | ---- |
+| id | Auto / SERIAL | 主键 |
+| question | TEXT | 用户原始问题 |
+| user_contact | VARCHAR | 联系方式 (可空) |
+| created_at | DATETIME | 创建时间 (auto_add) |
+| status | VARCHAR | open/pending/closed (默认 open) |
+| meta | JSON | 置信度、检索证据 |
 
 **chats**
 
-| 字段          | 类型            | 说明               |
-| ----------- | ------------- | ---------------- |
-| id          | UUID / SERIAL | 主键               |
-| session\_id | TEXT          | 会话标识（前端存储）       |
-| role        | TEXT          | user / assistant |
-| content     | TEXT          | 消息内容             |
-| created\_at | TIMESTAMP     | 发送时间             |
+| 字段 | 类型 | 说明 |
+| ---- | ---- | ---- |
+| id | Auto / SERIAL | 主键 |
+| session_id | VARCHAR | 会话标识（前端生成） |
+| role | VARCHAR | user / assistant |
+| content | TEXT | 消息内容 |
+| created_at | DATETIME | 创建时间 |
 
 ---
 
 ## API 约定
 
-* `POST /chat/ask`
+* `POST /api/chat/ask`
 
   * 请求：`{ sessionId, message, userContact? }`
   * 响应：`{ answer, usedKbSnippets: [...], confidence, ticketId? }`
-* `GET /tickets`
+* `GET /api/tickets`
 
   * 响应：`[{ id, question, status, createdAt, userContact }]`
 
@@ -256,9 +257,9 @@ faq-system/
 
 ## 知识库准备
 
-1. 从 **约 10 个 URL** 抽取 FAQ/产品文档，清洗为纯文本
-2. 合并到 `data/knowledge_base.txt`（< 500KB）
-3. 后端加载为嵌入索引 / 关键词索引（任选）
+1. 收集约 10 个 FAQ / 产品文档页面内容清洗为文本。
+2. 段落之间保留一个空行，放入 `backend/faqsite/data/knowledge_base.txt`。
+3. 重启或首次调用接口自动加载；若修改文件，可重启服务快速刷新（当前未实现自动热 reload）。
 
 > 作业提示“知识库可用若干网页保存为文本文件，体量较小，可不使用专门数据库”。
 
@@ -268,10 +269,10 @@ faq-system/
 
 在评审会前准备（建议在 README 顶部放置**短要点**）：
 
-* 技术与架构取舍：为何选该栈与简化点
-* 端到端 Demo：回答命中、回答未命中触发工单
-* 测试结论：单测与 E2E 的核心断言
-* 待改进清单：下一步会做什么
+* 技术取舍：简化为 TF‑IDF + 阈值，便于展示逻辑链路；LLM 非强制。
+* Demo 路径：命中问题 → 返回片段；陌生问题 → 建工单并返回 ticketId。
+* 测试覆盖：`test_chat.py` 内 3 条测试确保主路径正确。
+* 待改进：向量检索/混合检索、分页/过滤工单、会话上下文拼接、前端界面。
 
 > 作业要求“准备要点而非完整版文档；能解释实现选择与测试结果”。
 
